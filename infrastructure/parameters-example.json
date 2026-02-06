@@ -1,0 +1,22 @@
+[
+  {
+    "ParameterKey": "ForgeWebtriggerUrl",
+    "ParameterValue": "https://YOUR-WEBHOOK-URL"
+  },
+  {
+    "ParameterKey": "Environment",
+    "ParameterValue": "dev"
+  },
+  {
+    "ParameterKey": "JudgeModelId",
+    "ParameterValue": "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-3-5-sonnet-20240620-v1:0"
+  },
+  {
+    "ParameterKey": "LambdaConcurrencyLimit",
+    "ParameterValue": "10"
+  },
+  {
+    "ParameterKey": "AlarmNotificationEmail",
+    "ParameterValue": ""
+  }
+]

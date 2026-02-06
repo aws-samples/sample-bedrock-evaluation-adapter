@@ -1,0 +1,21 @@
+modules:
+  function:
+    - key: resolver
+      handler: index.handler
+    - key: llm-evaluation-handler
+      handler: index.llmEvaluationHandler
+  llm:
+    - key: llm-app
+      model:
+        - claude
+  webtrigger:
+    - key: llm-evaluation-trigger
+      function: llm-evaluation-handler
+      response:
+        type: dynamic
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/YOURID

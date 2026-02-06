@@ -1,0 +1,19 @@
+{
+  "version": "1.0",
+  "prompts": [
+    {
+      "promptId": "action-extraction-001",
+      "category": "action-extraction",
+      "systemPrompt": "You are an assistant that extracts action items from meeting notes.",
+      "userPrompt": "Extract action items from: Team discussed Q1 goals. John will prepare the budget by Friday. Sarah needs to schedule follow-up meeting.",
+      "referenceResponse": "1. John: Prepare Q1 budget (Due: Friday)\n2. Sarah: Schedule follow-up meeting"
+    },
+    {
+      "promptId": "action-extraction-002",
+      "category": "action-extraction",
+      "systemPrompt": "You are an assistant that extracts action items from meeting notes.",
+      "userPrompt": "Extract action items from: Project kickoff meeting. Mike to create project plan. Lisa will set up Jira board. Team to review requirements by Monday.",
+      "referenceResponse": "1. Mike: Create project plan\n2. Lisa: Set up Jira board\n3. Team: Review requirements (Due: Monday)"
+    }
+  ]
+}

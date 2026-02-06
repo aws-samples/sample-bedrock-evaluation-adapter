@@ -1,0 +1,847 @@
+# © 2026 Amazon Web Services, Inc. or its affiliates. All Rights Reserved.
+
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Complete infrastructure for Bedrock Evaluations Integration with Forge LLM'
+
+Conditions:
+  CreateSNSTopic: !Not [!Equals [!Ref AlarmNotificationEmail, '']]
+
+Parameters:
+  ForgeWebtriggerUrl:
+    Type: String
+    Description: URL of the Forge webtrigger endpoint for LLM invocation
+  
+  JudgeModelId:
+    Type: String
+    Description: Bedrock model ARN to use as judge
+    Default: arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-3-5-sonnet-20240620-v1:0
+  
+  Environment:
+    Type: String
+    Description: Environment name (dev, staging, prod)
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+  
+  LambdaConcurrencyLimit:
+    Type: Number
+    Description: Reserved concurrent executions for Lambda function (prevents runaway costs)
+    Default: 10
+    MinValue: 1
+    MaxValue: 1000
+  
+  AlarmNotificationEmail:
+    Type: String
+    Description: Email address for CloudWatch alarm notifications (leave empty to skip SNS setup)
+    Default: ''
+
+Resources:
+  # ============================================================================
+  # SNS TOPIC FOR ALARMS
+  # ============================================================================
+  
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: CreateSNSTopic
+    Properties:
+      DisplayName: !Sub 'Bedrock Evaluation Alarms - ${Environment}'
+      KmsMasterKeyId: !GetAtt EncryptionKey.Arn
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  AlarmTopicSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: CreateSNSTopic
+    Properties:
+      Protocol: email
+      TopicArn: !Ref AlarmTopic
+      Endpoint: !Ref AlarmNotificationEmail
+
+  # ============================================================================
+  # KMS KEYS
+  # ============================================================================
+  
+  # KMS key for encrypting Lambda environment variables and CloudWatch logs
+  EncryptionKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: !Sub 'KMS key for Bedrock Evaluation encryption - ${Environment}'
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: Enable IAM User Permissions
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+            Action:
+              - 'kms:Create*'
+              - 'kms:Describe*'
+              - 'kms:Enable*'
+              - 'kms:List*'
+              - 'kms:Put*'
+              - 'kms:Update*'
+              - 'kms:Revoke*'
+              - 'kms:Disable*'
+              - 'kms:Get*'
+              - 'kms:Delete*'
+              - 'kms:TagResource'
+              - 'kms:UntagResource'
+              - 'kms:ScheduleKeyDeletion'
+              - 'kms:CancelKeyDeletion'
+              - 'kms:Encrypt'
+              - 'kms:Decrypt'
+              - 'kms:ReEncrypt*'
+              - 'kms:GenerateDataKey*'
+              - 'kms:CreateGrant'
+              - 'kms:RetireGrant'
+              - 'kms:RevokeGrant'
+            Resource: '*'
+          - Sid: Allow CloudWatch Logs
+            Effect: Allow
+            Principal:
+              Service: !Sub 'logs.${AWS::Region}.amazonaws.com'
+            Action:
+              - 'kms:Encrypt'
+              - 'kms:Decrypt'
+              - 'kms:ReEncrypt*'
+              - 'kms:GenerateDataKey*'
+              - 'kms:CreateGrant'
+              - 'kms:DescribeKey'
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:*'
+          - Sid: Allow Lambda
+            Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action:
+              - 'kms:Decrypt'
+              - 'kms:DescribeKey'
+            Resource: '*'
+          - Sid: Allow SNS
+            Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action:
+              - 'kms:Decrypt'
+              - 'kms:GenerateDataKey'
+            Resource: '*'
+          - Sid: Allow CloudWatch Alarms
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action:
+              - 'kms:Decrypt'
+              - 'kms:GenerateDataKey'
+            Resource: !Sub 'arn:aws:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  EncryptionKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/bedrock-eval-${Environment}'
+      TargetKeyId: !Ref EncryptionKey
+
+  # ============================================================================
+  # S3 BUCKETS
+  # ============================================================================
+  
+  # S3 bucket for access logs
+  LoggingBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'bedrock-eval-logs-${Environment}-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      LoggingConfiguration:
+        DestinationBucketName: !Sub 'bedrock-eval-logs-${Environment}-${AWS::AccountId}'
+        LogFilePrefix: logging-bucket-logs/
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldLogs
+            Status: Enabled
+            ExpirationInDays: 90
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: AccessLogs
+
+  # S3 bucket for storing standard prompts
+  PromptsBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: LoggingBucket
+    Properties:
+      BucketName: !Sub 'bedrock-eval-prompts-${Environment}-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      LoggingConfiguration:
+        DestinationBucketName: !Ref LoggingBucket
+        LogFilePrefix: prompts-bucket-logs/
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldVersions
+            Status: Enabled
+            NoncurrentVersionExpirationInDays: 90
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: StandardPrompts
+
+  # S3 bucket for storing BYOIR datasets and evaluation results
+  DatasetBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: LoggingBucket
+    Properties:
+      BucketName: !Sub 'bedrock-eval-datasets-${Environment}-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      LoggingConfiguration:
+        DestinationBucketName: !Ref LoggingBucket
+        LogFilePrefix: datasets-bucket-logs/
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldDatasets
+            Status: Enabled
+            ExpirationInDays: 90
+          - Id: DeleteOldVersions
+            Status: Enabled
+            NoncurrentVersionExpirationInDays: 30
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: Datasets
+
+  # S3 Bucket Policy for LoggingBucket - Enforce TLS/HTTPS
+  LoggingBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref LoggingBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt LoggingBucket.Arn
+              - !Sub '${LoggingBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  # S3 Bucket Policy for PromptsBucket - Enforce TLS/HTTPS
+  PromptsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref PromptsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt PromptsBucket.Arn
+              - !Sub '${PromptsBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  # S3 Bucket Policy for DatasetBucket - Enforce TLS/HTTPS
+  DatasetBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DatasetBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt DatasetBucket.Arn
+              - !Sub '${DatasetBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  # ============================================================================
+  # IAM POLICIES (MANAGED)
+  # ============================================================================
+  
+  # Managed policy for Lambda execution
+  EvaluationLambdaPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Policy for Bedrock Evaluation Lambda function
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Read prompts from S3
+          - Sid: ReadPromptsFromS3
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:ListBucket
+            Resource:
+              - !GetAtt PromptsBucket.Arn
+              - !Sub '${PromptsBucket.Arn}/*'
+          
+          # Write dataset to S3
+          - Sid: WriteDatasetToS3
+            Effect: Allow
+            Action:
+              - s3:PutObject
+            Resource:
+              - !Sub '${DatasetBucket.Arn}/*'
+          
+          # KMS key access for decrypting environment variables
+          - Sid: DecryptEnvironmentVariables
+            Effect: Allow
+            Action:
+              - kms:Decrypt
+              - kms:DescribeKey
+            Resource: !GetAtt EncryptionKey.Arn
+
+  # Managed policy for Step Function CloudWatch Logs access
+  StepFunctionLogsPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Scoped CloudWatch Logs policy for Step Function
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Write logs to Step Function log group
+          - Sid: WriteLogsToStepFunctionLogGroup
+            Effect: Allow
+            Action:
+              - logs:CreateLogDelivery
+              - logs:GetLogDelivery
+              - logs:UpdateLogDelivery
+              - logs:DeleteLogDelivery
+              - logs:ListLogDeliveries
+              - logs:PutResourcePolicy
+              - logs:DescribeResourcePolicies
+              - logs:DescribeLogGroups
+            Resource: '*'
+          - Sid: WriteLogsToSpecificLogGroup
+            Effect: Allow
+            Action:
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: !GetAtt StepFunctionLogGroup.Arn
+
+  # Managed policy for Step Function execution
+  StepFunctionExecutionPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Policy for Bedrock Evaluation Step Function
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Invoke Lambda function
+          - Sid: InvokeLambdaFunction
+            Effect: Allow
+            Action:
+              - lambda:InvokeFunction
+            Resource:
+              - !GetAtt EvaluationLambda.Arn
+          
+          # Create Bedrock evaluation jobs - requires access to both evaluation jobs and foundation models
+          - Sid: CreateBedrockEvaluationJobs
+            Effect: Allow
+            Action:
+              - bedrock:CreateEvaluationJob
+            Resource:
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/*'
+          
+          # Get and list Bedrock evaluation jobs - scoped to specific naming pattern
+          - Sid: GetAndListBedrockEvaluationJobs
+            Effect: Allow
+            Action:
+              - bedrock:GetEvaluationJob
+              - bedrock:ListEvaluationJobs
+            Resource: !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:evaluation-job/evaluation-*'
+          
+          # Pass role to Bedrock
+          - Sid: PassRoleToBedrock
+            Effect: Allow
+            Action:
+              - iam:PassRole
+            Resource: !GetAtt BedrockEvaluationRole.Arn
+            Condition:
+              StringEquals:
+                'iam:PassedToService': 'bedrock.amazonaws.com'
+
+  # Managed policy for Bedrock evaluation jobs
+  BedrockEvaluationPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Policy for Bedrock evaluation jobs
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Read datasets from S3
+          - Sid: ReadDatasetsFromS3
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:ListBucket
+            Resource:
+              - !GetAtt DatasetBucket.Arn
+              - !Sub '${DatasetBucket.Arn}/*'
+          
+          # Write evaluation results to S3
+          - Sid: WriteEvaluationResultsToS3
+            Effect: Allow
+            Action:
+              - s3:PutObject
+            Resource:
+              - !Sub '${DatasetBucket.Arn}/*'
+          
+          # Invoke Bedrock models for evaluation - scoped to supported evaluator models
+          # Reference: https://docs.aws.amazon.com/bedrock/latest/userguide/evaluation-judge.html
+          - Sid: InvokeBedrockModels
+            Effect: Allow
+            Action:
+              - bedrock:InvokeModel
+              - bedrock:InvokeModelWithResponseStream
+            Resource:
+              # Anthropic Claude Models
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/anthropic.claude-3-haiku-20240307-v1:0'
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/anthropic.claude-3-5-sonnet-20240620-v1:0'
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/anthropic.claude-3-5-sonnet-20241022-v2:0'
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/anthropic.claude-3-5-haiku-20241022-v1:0'
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/anthropic.claude-3-7-sonnet-20250219-v1:0'
+              # Amazon Nova Models
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/amazon.nova-micro-v1:0'
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/amazon.nova-lite-v1:0'
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/amazon.nova-pro-v1:0'
+              # Meta Llama Models
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/meta.llama3-1-8b-instruct-v1:0'
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/meta.llama3-1-70b-instruct-v1:0'
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/meta.llama3-2-1b-instruct-v1:0'
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/meta.llama3-2-3b-instruct-v1:0'
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/meta.llama3-2-11b-instruct-v1:0'
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/meta.llama3-2-90b-instruct-v1:0'
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/meta.llama3-3-70b-instruct-v1:0'
+
+  # ============================================================================
+  # IAM ROLE FOR LAMBDA FUNCTION
+  # ============================================================================
+  
+  # IAM role for evaluation Lambda function
+  EvaluationLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess
+        - !Ref EvaluationLambdaPolicy
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ============================================================================
+  # LAMBDA FUNCTION
+  # ============================================================================
+  
+  # CloudWatch Log Group for Lambda function
+  LambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/bedrock-eval-lambda-${Environment}'
+      RetentionInDays: 30
+      KmsKeyId: !GetAtt EncryptionKey.Arn
+  
+  # Lambda function for processing prompts and generating BYOIR dataset
+  EvaluationLambda:
+    Type: AWS::Lambda::Function
+    DependsOn: LambdaLogGroup
+    Properties:
+      FunctionName: !Sub 'bedrock-eval-lambda-${Environment}'
+      Runtime: nodejs22.x
+      Handler: src/index.handler
+      Role: !GetAtt EvaluationLambdaRole.Arn
+      Timeout: 300
+      MemorySize: 1024
+      ReservedConcurrentExecutions: !Ref LambdaConcurrencyLimit
+      KmsKeyArn: !GetAtt EncryptionKey.Arn
+      Environment:
+        Variables:
+          FORGE_WEBTRIGGER_URL: !Ref ForgeWebtriggerUrl
+          PROMPTS_BUCKET: !Ref PromptsBucket
+          PROMPTS_KEY: 'prompts/standard-prompts.json'
+          DATASET_BUCKET: !Ref DatasetBucket
+          ENVIRONMENT: !Ref Environment
+      Code:
+        ZipFile: |
+          // Initial deployment code - replace with actual Lambda code via deployment script
+          exports.handler = async (event) => {};
+      TracingConfig:
+        Mode: Active
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: EvaluationProcessing
+
+  # ============================================================================
+  # STEP FUNCTION
+  # ============================================================================
+  
+  # IAM role for Step Function execution
+  StepFunctionExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Ref StepFunctionLogsPolicy
+        - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess
+        - !Ref StepFunctionExecutionPolicy
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # IAM role for Bedrock evaluation jobs
+  BedrockEvaluationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Ref BedrockEvaluationPolicy
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # CloudWatch Log Group for Step Function
+  StepFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/stepfunctions/BedrockEvaluationWorkflow-${Environment}'
+      RetentionInDays: 30
+      KmsKeyId: !GetAtt EncryptionKey.Arn
+
+  # Step Function State Machine
+  EvaluationStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub 'BedrockEvaluationWorkflow-${Environment}'
+      RoleArn: !GetAtt StepFunctionExecutionRole.Arn
+      TracingConfiguration:
+        Enabled: true
+      LoggingConfiguration:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt StepFunctionLogGroup.Arn
+      DefinitionString: !Sub |
+        {
+          "Comment": "Bedrock Evaluations Integration - Orchestrates prompt submission, dataset compilation, and evaluation job creation",
+          "StartAt": "GenerateRunId",
+          "States": {
+            "GenerateRunId": {
+              "Type": "Pass",
+              "Comment": "Generate a unique evaluation run ID",
+              "Parameters": {
+                "evaluationRunId.$": "States.UUID()"
+              },
+              "Next": "ProcessAndGenerateDataset"
+            },
+            "ProcessAndGenerateDataset": {
+              "Type": "Task",
+              "Comment": "Invoke Lambda to process prompts, call Forge webhook, accumulate responses in memory, and generate BYOIR dataset",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${EvaluationLambda.Arn}",
+                "Payload": {
+                  "evaluationRunId.$": "$.evaluationRunId"
+                }
+              },
+              "ResultPath": "$.lambdaResult",
+              "ResultSelector": {
+                "statusCode.$": "$.StatusCode",
+                "payload.$": "$.Payload"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.AWSLambdaException",
+                    "Lambda.SdkClientException",
+                    "Lambda.TooManyRequestsException"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "ResultPath": "$.error",
+                  "Next": "HandleFailure"
+                }
+              ],
+              "Next": "CheckResults"
+            },
+            "CheckResults": {
+              "Type": "Choice",
+              "Comment": "Validate that at least some prompts succeeded",
+              "Choices": [
+                {
+                  "Variable": "$.lambdaResult.payload.successCount",
+                  "NumericGreaterThan": 0,
+                  "Next": "CreateEvaluationJob"
+                }
+              ],
+              "Default": "HandleFailure"
+            },
+            "CreateEvaluationJob": {
+              "Type": "Task",
+              "Comment": "Create Bedrock Evaluation job using the compiled BYOIR dataset",
+              "Resource": "arn:aws:states:::aws-sdk:bedrock:createEvaluationJob",
+              "Parameters": {
+                "JobName.$": "States.Format('evaluation-{}', $.evaluationRunId)",
+                "RoleArn": "${BedrockEvaluationRole.Arn}",
+                "ApplicationType": "ModelEvaluation",
+                "EvaluationConfig": {
+                  "Automated": {
+                    "DatasetMetricConfigs": [
+                      {
+                        "TaskType": "General",
+                        "Dataset": {
+                          "Name.$": "States.Format('dataset-{}', $.evaluationRunId)",
+                          "DatasetLocation": {
+                            "S3Uri.$": "States.Format('s3://${DatasetBucket}/datasets/{}/prompt-dataset.jsonl', $.evaluationRunId)"
+                          }
+                        },
+                        "MetricNames": [
+                          "Builtin.Correctness",
+                          "Builtin.Completeness",
+                          "Builtin.Helpfulness",
+                          "Builtin.Coherence",
+                          "Builtin.Relevance"
+                        ]
+                      }
+                    ],
+                    "EvaluatorModelConfig": {
+                      "BedrockEvaluatorModels": [
+                        {
+                          "ModelIdentifier": "${JudgeModelId}"
+                        }
+                      ]
+                    }
+                  }
+                },
+                "InferenceConfig": {
+                  "Models": [
+                    {
+                      "BedrockModel": {
+                        "ModelIdentifier": "${JudgeModelId}"
+                      }
+                    }
+                  ]
+                },
+                "OutputDataConfig": {
+                  "S3Uri.$": "States.Format('s3://${DatasetBucket}/evaluation-results/{}/output/', $.evaluationRunId)"
+                }
+              },
+              "ResultPath": "$.evaluationJobResult",
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Bedrock.ThrottlingException",
+                    "Bedrock.ServiceUnavailableException"
+                  ],
+                  "IntervalSeconds": 5,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "ResultPath": "$.error",
+                  "Next": "HandleFailure"
+                }
+              ],
+              "Next": "Success"
+            },
+            "Success": {
+              "Type": "Succeed",
+              "Comment": "Evaluation workflow completed successfully"
+            },
+            "HandleFailure": {
+              "Type": "Fail",
+              "Comment": "Workflow failed - error details logged in $.error",
+              "Error": "EvaluationWorkflowFailed",
+              "Cause": "The evaluation workflow encountered an error. Check CloudWatch logs for details."
+            }
+          }
+        }
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ============================================================================
+  # CLOUDWATCH ALARMS
+  # ============================================================================
+  
+  # Alarm for Lambda function errors
+  EvaluationLambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Alert when evaluation Lambda has errors
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref EvaluationLambda
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !If [CreateSNSTopic, !Ref AlarmTopic, !Ref 'AWS::NoValue']
+      OKActions:
+        - !If [CreateSNSTopic, !Ref AlarmTopic, !Ref 'AWS::NoValue']
+      InsufficientDataActions: []
+
+  # Alarm for Step Function execution failures
+  StepFunctionFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Alert when Step Function executions fail
+      MetricName: ExecutionsFailed
+      Namespace: AWS/States
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: StateMachineArn
+          Value: !Ref EvaluationStateMachine
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !If [CreateSNSTopic, !Ref AlarmTopic, !Ref 'AWS::NoValue']
+      OKActions:
+        - !If [CreateSNSTopic, !Ref AlarmTopic, !Ref 'AWS::NoValue']
+      InsufficientDataActions: []
+
+# ============================================================================
+# OUTPUTS
+# ============================================================================
+
+Outputs:
+  PromptsBucketName:
+    Description: Name of the S3 bucket for standard prompts
+    Value: !Ref PromptsBucket
+    Export:
+      Name: !Sub 'BedrockEval-PromptsBucket-${Environment}'
+  
+  DatasetBucketName:
+    Description: Name of the S3 bucket for datasets and results
+    Value: !Ref DatasetBucket
+    Export:
+      Name: !Sub 'BedrockEval-DatasetBucket-${Environment}'
+  
+  EvaluationLambdaArn:
+    Description: ARN of the evaluation Lambda function
+    Value: !GetAtt EvaluationLambda.Arn
+    Export:
+      Name: !Sub 'BedrockEval-EvaluationLambda-${Environment}'
+  
+  StateMachineArn:
+    Description: ARN of the Step Function state machine
+    Value: !GetAtt EvaluationStateMachine.Arn
+    Export:
+      Name: !Sub 'BedrockEval-StateMachine-${Environment}'
+  
+  StepFunctionRoleArn:
+    Description: ARN of the Step Function execution role
+    Value: !GetAtt StepFunctionExecutionRole.Arn
+    Export:
+      Name: !Sub 'BedrockEval-StepFunctionRole-${Environment}'
+  
+  BedrockEvaluationRoleArn:
+    Description: ARN of the Bedrock evaluation role
+    Value: !GetAtt BedrockEvaluationRole.Arn
+    Export:
+      Name: !Sub 'BedrockEval-BedrockRole-${Environment}'
+  
+  EncryptionKeyArn:
+    Description: ARN of the KMS encryption key
+    Value: !GetAtt EncryptionKey.Arn
+    Export:
+      Name: !Sub 'BedrockEval-EncryptionKey-${Environment}'
+  
+  AlarmTopicArn:
+    Condition: CreateSNSTopic
+    Description: ARN of the SNS topic for alarm notifications
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub 'BedrockEval-AlarmTopic-${Environment}'
